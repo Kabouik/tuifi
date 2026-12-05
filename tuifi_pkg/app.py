@@ -795,8 +795,10 @@ class App:
         - tap: foot sends press+release in one burst, which ncurses merges into
           BUTTON1_CLICKED; split it back into PRESSED, then a queued RELEASED.
         - long-press: foot sends nothing while the finger is held, then press +
-          a small drag + release on lift (ncurses may swallow the press, leaving
-          a bare motion event). A release after <=1 row of drag becomes RMB.
+          a small drag + release on lift, all in one burst, so ncurses swallows
+          the press and reports a bare motion event. A release after such a
+          press-less drag of <=1 row becomes RMB. A mouse press is never
+          swallowed, so a sloppy mouse click can't trigger this.
         - swipe: foot sends wheel events, passed through. LMB drags of 2+ rows
           (mouse, or foot after its long-press delay) also become wheel events.
         - RMB is reported on release: ncurses decodes horizontal wheel-left
@@ -821,7 +823,7 @@ class App:
             except curses.error:
                 pass
             return mid, mx, my, mz, curses.BUTTON1_PRESSED
-        drag = self._mouse_drag                         # [row0, col0, last_row, moved, scrolling]
+        drag = self._mouse_drag                         # [row0, col0, last_row, press_swallowed, scrolling]
         if bstate & curses.BUTTON1_PRESSED:
             self._mouse_drag = [my, mx, my, False, False]
             return mid, mx, my, mz, bstate
@@ -835,7 +837,6 @@ class App:
             if drag is None:                            # ?1002 only reports motion with a
                 self._mouse_drag = [my, mx, my, True, False]  # button held: press was swallowed
                 return mid, mx, my, mz, 0
-            drag[3] = True
             if not drag[4]:
                 if abs(my - drag[0]) < 2 and abs(mx - drag[1]) <= 2:
                     return mid, mx, my, mz, 0           # jitter / long-press lift

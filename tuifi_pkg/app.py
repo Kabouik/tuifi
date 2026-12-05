@@ -276,6 +276,7 @@ class App:
         self._q_overlay_scroll: int = 0
         self._mouse_last_press: tuple = (0.0, -1, -1)  # (time, row, col) for double-click / long-press
         self._mouse_long_press_pending: bool = False
+        self._mouse_drag: Optional[list] = None  # [row, col, dragging] while LMB/touch is held
         self._cover_lyrics: bool = True; self._cover_lyrics_max_scroll: int = 10_000
         self._show_singles_eps: bool = bool(self.settings.get("include_singles_and_eps_in_artist_tab", False))
         self._notify_on_track: bool = bool(self.settings.get("notify_on_track", False))
@@ -731,8 +732,12 @@ class App:
         self.stdscr.keypad(True)
         curses.noecho()
         curses.cbreak()
-        curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
         curses.mouseinterval(0)
+        # ncurses only enables click tracking (?1000); ?1002 adds motion reports
+        # while a button is held, needed for touch drag-to-scroll.
+        sys.stdout.buffer.write(b"\x1b[?1002h")
+        sys.stdout.buffer.flush()
         if curses.has_colors():
             curses.start_color()
             curses.use_default_colors()
@@ -782,6 +787,40 @@ class App:
     def _full_redraw(self) -> None:
         self._need_redraw = True
         self._redraw_status_only = False
+
+    def _getmouse(self) -> tuple:
+        """curses.getmouse() wrapper adding touch support: vertical drags with
+        LMB/finger held become wheel events (natural scroll direction), and any
+        drag cancels the pending long-press."""
+        mid, mx, my, mz, bstate = curses.getmouse()
+        _btn5 = getattr(curses, "BUTTON5_PRESSED", 0x200000)
+        if bstate & (curses.BUTTON4_PRESSED | _btn5):
+            return mid, mx, my, mz, bstate
+        drag = self._mouse_drag
+        if bstate & curses.REPORT_MOUSE_POSITION:
+            if drag is None:
+                return mid, mx, my, mz, 0
+            dy = my - drag[0]
+            if not dy and not drag[2] and abs(mx - drag[1]) <= 1:
+                return mid, mx, my, mz, 0                # finger jitter → still a long-press
+            drag[2] = True
+            self._mouse_long_press_pending = False
+            drag[0], drag[1] = my, mx
+            if not dy:
+                return mid, mx, my, mz, 0
+            wheel = curses.BUTTON4_PRESSED if dy > 0 else _btn5
+            for _ in range(min(abs(dy), 5) - 1):        # fast flick skipped rows
+                try:
+                    curses.ungetmouse(mid, mx, my, mz, wheel)
+                except curses.error:
+                    break
+            return mid, mx, my, mz, wheel
+        if bstate & curses.BUTTON1_PRESSED:
+            self._mouse_drag = [my, mx, False]
+        elif bstate & curses.BUTTON1_RELEASED:
+            self._mouse_drag = None
+            self._mouse_long_press_pending = False
+        return mid, mx, my, mz, bstate
 
     def _toast_redraw(self, msg: str) -> None:
         self.toast(msg)
@@ -1487,7 +1526,7 @@ class App:
                     s, cur = undo_stack.pop()
             elif ch == curses.KEY_MOUSE:
                 try:
-                    _, mx, my, _, bstate = curses.getmouse()
+                    _, mx, my, _, bstate = self._getmouse()
                 except curses.error:
                     continue
                 if (not (y0 <= my < y0 + box_h and x0 <= mx < x0 + box_w)
@@ -2959,7 +2998,7 @@ class App:
 
                 if ch == curses.KEY_MOUSE:
                     try:
-                        _, mx, my, _, bstate = curses.getmouse()
+                        _, mx, my, _, bstate = self._getmouse()
                     except curses.error:
                         continue
                     if not (y0 <= my < y0 + box_h and x0 <= mx < x0 + box_w):
@@ -3405,7 +3444,7 @@ class App:
                     continue
                 elif ch == curses.KEY_MOUSE:
                     try:
-                        _, _mx, _my, _, bstate = curses.getmouse()
+                        _, _mx, _my, _, bstate = self._getmouse()
                         _btn5 = getattr(curses, "BUTTON5_PRESSED", 0x200000)
                         if bstate & curses.BUTTON4_PRESSED:
                             manual_scroll = True
@@ -5361,7 +5400,7 @@ class App:
 
                 if ch == curses.KEY_MOUSE:
                     try:
-                        _, mx, my, _, bstate = curses.getmouse()
+                        _, mx, my, _, bstate = self._getmouse()
                     except curses.error:
                         continue
                     if not (y0 <= my < y0 + box_h and x0 <= mx < x0 + box_w):
@@ -5600,7 +5639,7 @@ class App:
 
                 if ch == curses.KEY_MOUSE:
                     try:
-                        _, mx, my, _, bstate = curses.getmouse()
+                        _, mx, my, _, bstate = self._getmouse()
                     except curses.error:
                         continue
                     if not (y0 <= my < y0 + box_h and x0 <= mx < x0 + box_w):
@@ -5847,7 +5886,7 @@ class App:
 
                 if ch == curses.KEY_MOUSE:
                     try:
-                        _, mx, my, _, bstate = curses.getmouse()
+                        _, mx, my, _, bstate = self._getmouse()
                     except curses.error:
                         continue
                     if not (y0 <= my < y0 + box_h and x0 <= mx < x0 + box_w):
@@ -7103,7 +7142,7 @@ class App:
                     continue
                 if ch == curses.KEY_MOUSE:
                     try:
-                        _, mx, my, _, bstate = curses.getmouse()
+                        _, mx, my, _, bstate = self._getmouse()
                     except curses.error:
                         continue
                     _btn5 = getattr(curses, "BUTTON5_PRESSED", 0x200000)
@@ -8094,10 +8133,13 @@ class App:
             ch = self.stdscr.getch()
             if ch == -1:
                 if self._mouse_long_press_pending:
-                    t0, _, _ = self._mouse_last_press
-                    if time.time() - t0 >= 0.5:
+                    t0, ly, lx = self._mouse_last_press
+                    if time.time() - t0 >= 0.5:                # long-press → right-click
                         self._mouse_long_press_pending = False
-                        self.context_actions_popup()
+                        try:
+                            curses.ungetmouse(0, lx, ly, 0, curses.BUTTON3_PRESSED)
+                        except curses.error:
+                            pass
                 time.sleep(0.004)
                 continue
 
@@ -8105,7 +8147,7 @@ class App:
 
             if ch == curses.KEY_MOUSE:
                 try:
-                    _, mx, my, _, bstate = curses.getmouse()
+                    _, mx, my, _, bstate = self._getmouse()
                 except curses.error:
                     continue
                 h, w = self.stdscr.getmaxyx()
@@ -8149,7 +8191,7 @@ class App:
                     if bstate & curses.BUTTON1_PRESSED:
                         now = time.time()
                         t0, ly, lx = self._mouse_last_press
-                        is_dbl = now - t0 < 0.35 and ly == my and lx == mx
+                        is_dbl = now - t0 < 0.35 and ly == my and abs(lx - mx) <= 2  # tolerate touch
                         self._mouse_last_press = (now, my, mx)
                         self._mouse_long_press_pending = not is_dbl
                         if (self._cava_pane_geom and self._cava_pane    # click on spectrum → cycle color
@@ -8229,8 +8271,6 @@ class App:
                                 self.context_actions_popup()
                             else:
                                 self.show_help_dialog()
-                    elif bstate & curses.BUTTON1_RELEASED:
-                        self._mouse_long_press_pending = False
                 continue
 
             if ch == 27:
@@ -9529,7 +9569,11 @@ def main(argv: List[str]) -> int:
     _SIXEL_SUPPORTED = _probe_sixel_support()
 
     os.environ.setdefault("ESCDELAY", "25")  # shorten ncurses ESC wait (ms)
-    curses.wrapper(wrapped)
+    try:
+        curses.wrapper(wrapped)
+    finally:
+        sys.stdout.write("\x1b[?1002l")  # disable drag mouse tracking
+        sys.stdout.flush()
     sys.stdout.write("\x1b[?25h\x1b]112\x07")  # restore cursor visibility and color
     sys.stdout.flush()
     return 0

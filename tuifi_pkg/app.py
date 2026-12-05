@@ -276,7 +276,7 @@ class App:
         self._q_overlay_scroll: int = 0
         self._mouse_last_press: tuple = (0.0, -1, -1)  # (time, row, col) for double-click / long-press
         self._mouse_long_press_pending: bool = False
-        self._mouse_drag: Optional[list] = None  # [row, col, dragging] while LMB/touch is held
+        self._mouse_drag: Optional[list] = None  # see _translate_mouse; set while LMB/touch is held
         self._cover_lyrics: bool = True; self._cover_lyrics_max_scroll: int = 10_000
         self._show_singles_eps: bool = bool(self.settings.get("include_singles_and_eps_in_artist_tab", False))
         self._notify_on_track: bool = bool(self.settings.get("notify_on_track", False))
@@ -789,14 +789,20 @@ class App:
         self._redraw_status_only = False
 
     def _getmouse(self) -> tuple:
-        """curses.getmouse() wrapper adding touch support: vertical drags with
-        LMB/finger held become wheel events (natural scroll direction), and any
-        drag cancels the pending long-press.
+        """curses.getmouse() wrapper adding touch support (tested against foot,
+        which converts touch to mouse events itself):
 
-        RMB is reported on release: ncurses decodes horizontal wheel-left
-        (SGR 66, sent by foot on any sideways touch swipe) as BUTTON3_PRESSED
-        with no matching release, and then decodes the next real RMB press as
-        motion. Only a real right-click produces BUTTON3_RELEASED."""
+        - tap: foot sends press+release in one burst, which ncurses merges into
+          BUTTON1_CLICKED; split it back into PRESSED, then a queued RELEASED.
+        - long-press: foot sends nothing while the finger is held, then press +
+          a small drag + release on lift (ncurses may swallow the press, leaving
+          a bare motion event). A release after <=1 row of drag becomes RMB.
+        - swipe: foot sends wheel events, passed through. LMB drags of 2+ rows
+          (mouse, or foot after its long-press delay) also become wheel events.
+        - RMB is reported on release: ncurses decodes horizontal wheel-left
+          (SGR 66, sent by foot on sideways swipes) as BUTTON3_PRESSED with no
+          release, then decodes the next real RMB press as motion. Only a real
+          right-click produces BUTTON3_RELEASED."""
         mid, mx, my, mz, bstate = curses.getmouse()
         ev = self._translate_mouse(mid, mx, my, mz, bstate)
         debug_log(f"mouse: y={my} x={mx} raw={bstate:#x} -> {ev[4]:#x} drag={self._mouse_drag}")
@@ -805,21 +811,41 @@ class App:
     def _translate_mouse(self, mid: int, mx: int, my: int, mz: int, bstate: int) -> tuple:
         _btn5 = getattr(curses, "BUTTON5_PRESSED", 0x200000)
         if bstate & (curses.BUTTON4_PRESSED | _btn5):
+            self._mouse_drag = None                     # no button is held while wheeling
             return mid, mx, my, mz, bstate
+        if bstate & (curses.BUTTON3_RELEASED | curses.BUTTON3_CLICKED):
+            return mid, mx, my, mz, curses.BUTTON3_PRESSED
         if bstate & curses.BUTTON3_PRESSED:
             return mid, mx, my, mz, 0
-        if bstate & curses.BUTTON3_RELEASED:
-            return mid, mx, my, mz, curses.BUTTON3_PRESSED
-        drag = self._mouse_drag
-        if bstate & curses.REPORT_MOUSE_POSITION:
-            if drag is None:
-                return mid, mx, my, mz, 0
-            dy = my - drag[0]
-            if not dy and not drag[2] and abs(mx - drag[1]) <= 1:
-                return mid, mx, my, mz, 0                # finger jitter → still a long-press
-            drag[2] = True
+        if bstate & curses.BUTTON1_CLICKED:
+            self._mouse_drag = None
+            try:
+                curses.ungetmouse(mid, mx, my, mz, curses.BUTTON1_RELEASED)
+            except curses.error:
+                pass
+            return mid, mx, my, mz, curses.BUTTON1_PRESSED
+        drag = self._mouse_drag                         # [row0, col0, last_row, moved, scrolling]
+        if bstate & curses.BUTTON1_PRESSED:
+            self._mouse_drag = [my, mx, my, False, False]
+            return mid, mx, my, mz, bstate
+        if bstate & curses.BUTTON1_RELEASED:
+            self._mouse_drag = None
             self._mouse_long_press_pending = False
-            drag[0], drag[1] = my, mx
+            if drag and drag[3] and not drag[4] and abs(my - drag[0]) <= 1:
+                return mid, drag[1], drag[0], mz, curses.BUTTON3_PRESSED   # foot long-press
+            return mid, mx, my, mz, bstate
+        if bstate & curses.REPORT_MOUSE_POSITION:
+            if drag is None:                            # ?1002 only reports motion with a
+                self._mouse_drag = [my, mx, my, True, False]  # button held: press was swallowed
+                return mid, mx, my, mz, 0
+            drag[3] = True
+            if not drag[4]:
+                if abs(my - drag[0]) < 2 and abs(mx - drag[1]) <= 2:
+                    return mid, mx, my, mz, 0           # jitter / long-press lift
+                drag[4] = True
+                self._mouse_long_press_pending = False
+            dy = my - drag[2]
+            drag[2] = my
             if not dy:
                 return mid, mx, my, mz, 0
             wheel = curses.BUTTON4_PRESSED if dy > 0 else _btn5
@@ -829,11 +855,6 @@ class App:
                 except curses.error:
                     break
             return mid, mx, my, mz, wheel
-        if bstate & curses.BUTTON1_PRESSED:
-            self._mouse_drag = [my, mx, False]
-        elif bstate & curses.BUTTON1_RELEASED:
-            self._mouse_drag = None
-            self._mouse_long_press_pending = False
         return mid, mx, my, mz, bstate
 
     def _toast_redraw(self, msg: str) -> None:

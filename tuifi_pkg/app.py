@@ -791,11 +791,20 @@ class App:
     def _getmouse(self) -> tuple:
         """curses.getmouse() wrapper adding touch support: vertical drags with
         LMB/finger held become wheel events (natural scroll direction), and any
-        drag cancels the pending long-press."""
+        drag cancels the pending long-press.
+
+        RMB is reported on release: ncurses decodes horizontal wheel-left
+        (SGR 66, sent by foot on any sideways touch swipe) as BUTTON3_PRESSED
+        with no matching release, and then decodes the next real RMB press as
+        motion. Only a real right-click produces BUTTON3_RELEASED."""
         mid, mx, my, mz, bstate = curses.getmouse()
         _btn5 = getattr(curses, "BUTTON5_PRESSED", 0x200000)
         if bstate & (curses.BUTTON4_PRESSED | _btn5):
             return mid, mx, my, mz, bstate
+        if bstate & curses.BUTTON3_PRESSED:
+            return mid, mx, my, mz, 0
+        if bstate & curses.BUTTON3_RELEASED:
+            return mid, mx, my, mz, curses.BUTTON3_PRESSED
         drag = self._mouse_drag
         if bstate & curses.REPORT_MOUSE_POSITION:
             if drag is None:
@@ -8136,8 +8145,8 @@ class App:
                     t0, ly, lx = self._mouse_last_press
                     if time.time() - t0 >= 0.5:                # long-press → right-click
                         self._mouse_long_press_pending = False
-                        try:
-                            curses.ungetmouse(0, lx, ly, 0, curses.BUTTON3_PRESSED)
+                        try:                                   # _getmouse maps RMB release → press
+                            curses.ungetmouse(0, lx, ly, 0, curses.BUTTON3_RELEASED)
                         except curses.error:
                             pass
                 time.sleep(0.004)

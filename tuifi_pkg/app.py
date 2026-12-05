@@ -798,6 +798,11 @@ class App:
         with no matching release, and then decodes the next real RMB press as
         motion. Only a real right-click produces BUTTON3_RELEASED."""
         mid, mx, my, mz, bstate = curses.getmouse()
+        ev = self._translate_mouse(mid, mx, my, mz, bstate)
+        debug_log(f"mouse: y={my} x={mx} raw={bstate:#x} -> {ev[4]:#x} drag={self._mouse_drag}")
+        return ev
+
+    def _translate_mouse(self, mid: int, mx: int, my: int, mz: int, bstate: int) -> tuple:
         _btn5 = getattr(curses, "BUTTON5_PRESSED", 0x200000)
         if bstate & (curses.BUTTON4_PRESSED | _btn5):
             return mid, mx, my, mz, bstate
